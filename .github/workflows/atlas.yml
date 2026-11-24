@@ -42,9 +42,50 @@ defaults:
     working-directory: atlas
 
 jobs:
+  # Both candidates build from source the same way, so the remote modes
+  # differ only by the change under test.
+  struo-candidates:
+    name: Build Struo ${{ matrix.name }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: tuist-linux-large
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - name: main
+            sha: a650031bb9a1c40337cce5f12adf8423826ea9bc
+          - name: branch
+            sha: 98808c8d4e89ee1d36436a2b0087e33dac7e03ee
+    defaults:
+      run:
+        working-directory: struo
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: tuist/struo
+          ref: ${{ matrix.sha }}
+          path: struo
+          persist-credentials: false
+      - name: Build struo-cli
+        env:
+          STRUO_RELEASE_VERSION: 2.15.5-${{ matrix.name }}
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y binutils build-essential libcap-ng-dev libasound2-dev
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0
+          "$HOME/.cargo/bin/cargo" build --release --locked -p struo-cli
+          mkdir -p "$RUNNER_TEMP/struo-candidate"
+          cp target/release/struo "$RUNNER_TEMP/struo-candidate/struo"
+          "$RUNNER_TEMP/struo-candidate/struo" --version
+      - uses: actions/upload-artifact@v6
+        with:
+          name: struo-${{ matrix.name }}
+          path: ${{ runner.temp }}/struo-candidate/struo
+
   production-remote-execution:
     name: Struo production comparison
     if: github.event_name == 'workflow_dispatch'
+    needs: struo-candidates
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     permissions:
@@ -73,20 +114,23 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /opt/mix
           echo /opt/erlang/bin >> "$GITHUB_PATH"
           echo /opt/elixir/bin >> "$GITHUB_PATH"
+      # The candidate (the branch) runs local and remote builds; the baseline
+      # (main) runs remote builds only, so the comparison isolates the change.
+      - uses: actions/download-artifact@v7
+        with:
+          name: struo-main
+          path: ${{ runner.temp }}/struo-baseline
+      - uses: actions/download-artifact@v7
+        with:
+          name: struo-branch
+          path: ${{ runner.temp }}/struo-bin
       - name: Install Struo
         run: |
-          # The candidate runs local and remote builds; the baseline runs
-          # remote builds only, so the comparison isolates the candidate.
-          install() {
-            archive="struo-$2-x86_64-unknown-linux-gnu.tar.gz"
-            curl -fLsS --retry 3 "https://github.com/tuist/struo/releases/download/$2/$archive" -o "$RUNNER_TEMP/$archive"
-            echo "$3  $RUNNER_TEMP/$archive" | sha256sum -c -
-            mkdir -p "$RUNNER_TEMP/$1"
-            tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/$1"
-            "$RUNNER_TEMP/$1/struo" --version
-          }
-          install struo-baseline 2.14.7 738cb09b67c3316930c3b2b5a93277fa104b1a06742da3090a5979e03644bc20
-          install struo-bin 2.15.5 51cfa6465daba71b7865ade261999885e456a57f3b2b19f7618927c4df928e40
+          sudo apt-get install -y tcpdump
+          for dir in struo-baseline struo-bin; do
+            chmod +x "$RUNNER_TEMP/$dir/struo"
+            "$RUNNER_TEMP/$dir/struo" --version
+          done
           echo "$RUNNER_TEMP/struo-bin" >> "$GITHUB_PATH"
       - name: Configure production execution for tuist/atlas
         run: |
@@ -112,6 +156,7 @@ jobs:
           EOF
           mkdir -p "$RUNNER_TEMP/struo-evidence"
           cp struo.toml "$RUNNER_TEMP/struo-evidence/struo.toml"
+          getent ahosts tuist-eu-west-1.kura.tuist.dev | tee "$RUNNER_TEMP/struo-evidence/kura-addresses.txt"
           nproc | tee "$RUNNER_TEMP/struo-evidence/coordinator-cpus.txt"
           free -b > "$RUNNER_TEMP/struo-evidence/coordinator-memory.txt"
           struo auth login --provider production --no-browser
@@ -144,9 +189,28 @@ jobs:
                 rm -rf .struo
                 export XDG_CACHE_HOME="$RUNNER_TEMP/struo-cache-$mode-$trial-$phase"
                 export XDG_STATE_HOME="$evidence/$phase-state"
+                # Cold builds record every connection's SYN, FIN and RST on
+                # port 443, plus ICMP, to show which side resets connections.
+                if [ "$phase" = cold ]; then
+                  nstat -az > "$evidence/cold-nstat-before.txt"
+                  sudo tcpdump -i any -nn -s 128 -U -w "$evidence/cold.pcap" \
+                    '(tcp port 443 and (tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0)) or icmp' \
+                    2> "$evidence/cold-tcpdump.log" &
+                  capture=$!
+                  sleep 2
+                fi
                 /usr/bin/time -f '%e' -o "$evidence/$phase-wall-seconds.txt" \
                   "$bin" -vv build "${remote_flags[@]}" --config "token=$token" atlas/mix_application_test \
                   2>&1 | tee "$evidence/$phase.log"
+                if [ "$phase" = cold ]; then
+                  sleep 1
+                  sudo kill -INT "$capture" || true
+                  wait "$capture" || true
+                  nstat -az > "$evidence/cold-nstat-after.txt"
+                  sudo chown "$(id -u):$(id -g)" "$evidence/cold.pcap"
+                  tcpdump -r "$evidence/cold.pcap" -nn -v -tttt 'tcp[tcpflags] & tcp-rst != 0' \
+                    > "$evidence/cold-rst.txt" 2>/dev/null || true
+                fi
                 "$bin" --format json cache stats > "$evidence/$phase-cache-stats.json"
                 find .struo/out -type f -print0 | sort -z | xargs -0 sha256sum > "$evidence/$phase-files.txt"
                 find .struo/out -type l -printf '%p -> %l\n' | sort > "$evidence/$phase-links.txt"
