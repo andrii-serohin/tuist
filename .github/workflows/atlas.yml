@@ -75,13 +75,18 @@ jobs:
           echo /opt/elixir/bin >> "$GITHUB_PATH"
       - name: Install Struo
         run: |
-          version=2.14.2
-          archive="struo-$version-x86_64-unknown-linux-gnu.tar.gz"
-          curl -fLsS --retry 3 "https://github.com/tuist/struo/releases/download/$version/$archive" -o "$RUNNER_TEMP/$archive"
-          echo "67772a7a1dd8738d92b4d5105b5c3b675c727ae09ddd490005baf75c658e0743  $RUNNER_TEMP/$archive" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/struo-bin"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/struo-bin"
-          "$RUNNER_TEMP/struo-bin/struo" --version
+          # The candidate runs local and remote builds; the baseline runs
+          # remote builds only, so the comparison isolates the candidate.
+          install() {
+            archive="struo-$2-x86_64-unknown-linux-gnu.tar.gz"
+            curl -fLsS --retry 3 "https://github.com/tuist/struo/releases/download/$2/$archive" -o "$RUNNER_TEMP/$archive"
+            echo "$3  $RUNNER_TEMP/$archive" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/$1"
+            tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/$1"
+            "$RUNNER_TEMP/$1/struo" --version
+          }
+          install struo-baseline 2.14.5 67e7fb41c51d122f00461ab984526c374327e7b5bc87d9f52920d7757e92fd69
+          install struo-bin 2.14.6 075065f54778c0f058891bf05bc1a348ec216d07f013cae93bf198f379ea1e46
           echo "$RUNNER_TEMP/struo-bin" >> "$GITHUB_PATH"
       - name: Configure production execution for tuist/atlas
         run: |
@@ -120,24 +125,29 @@ jobs:
           # runner; modes alternate so neither always runs first.
           for trial in 1 2 3; do
             case "$trial" in
-              2) modes="remote local" ;;
-              *) modes="local remote" ;;
+              1) modes="local remote-baseline remote" ;;
+              2) modes="remote local remote-baseline" ;;
+              *) modes="remote-baseline remote local" ;;
             esac
             for mode in $modes; do
               remote_flags=(--remote --compute production)
               if [ "$mode" = local ]; then remote_flags=(); fi
+              bin="$RUNNER_TEMP/struo-bin/struo"
+              if [ "$mode" = remote-baseline ]; then
+                bin="$RUNNER_TEMP/struo-baseline/struo"
+              fi
               token="struo-production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$trial-$mode"
               evidence="$RUNNER_TEMP/struo-evidence/$mode/trial-$trial"
               mkdir -p "$evidence"
-              struo --version | tee "$evidence/version.txt"
+              "$bin" --version | tee "$evidence/version.txt"
               for phase in cold warm; do
                 rm -rf .struo
                 export XDG_CACHE_HOME="$RUNNER_TEMP/struo-cache-$mode-$trial-$phase"
                 export XDG_STATE_HOME="$evidence/$phase-state"
                 /usr/bin/time -f '%e' -o "$evidence/$phase-wall-seconds.txt" \
-                  struo -vv build "${remote_flags[@]}" --config "token=$token" atlas/mix_application_test \
+                  "$bin" -vv build "${remote_flags[@]}" --config "token=$token" atlas/mix_application_test \
                   2>&1 | tee "$evidence/$phase.log"
-                struo --format json cache stats > "$evidence/$phase-cache-stats.json"
+                "$bin" --format json cache stats > "$evidence/$phase-cache-stats.json"
                 find .struo/out -type f -print0 | sort -z | xargs -0 sha256sum > "$evidence/$phase-files.txt"
                 find .struo/out -type l -printf '%p -> %l\n' | sort > "$evidence/$phase-links.txt"
                 test -s "$evidence/$phase-files.txt"
