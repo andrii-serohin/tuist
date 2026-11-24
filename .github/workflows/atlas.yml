@@ -85,8 +85,8 @@ jobs:
             tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/$1"
             "$RUNNER_TEMP/$1/struo" --version
           }
-          install struo-baseline 2.14.6 075065f54778c0f058891bf05bc1a348ec216d07f013cae93bf198f379ea1e46
-          install struo-bin 2.14.7 738cb09b67c3316930c3b2b5a93277fa104b1a06742da3090a5979e03644bc20
+          install struo-baseline 2.14.7 738cb09b67c3316930c3b2b5a93277fa104b1a06742da3090a5979e03644bc20
+          install struo-bin 2.15.5 51cfa6465daba71b7865ade261999885e456a57f3b2b19f7618927c4df928e40
           echo "$RUNNER_TEMP/struo-bin" >> "$GITHUB_PATH"
       - name: Configure production execution for tuist/atlas
         run: |
