@@ -1,6 +1,7 @@
 name: Atlas
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
@@ -41,7 +42,130 @@ defaults:
     working-directory: atlas
 
 jobs:
+  production-remote-execution:
+    name: Struo production comparison
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: .
+    env:
+      STRUO_CACHE_PROVIDER: production
+      MIX_HOME: /opt/mix
+      MIX_REBAR3: /opt/mix/rebar3
+      ERL_FLAGS: '+S 4:4'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned coordinator toolchain
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libasound2t64 libssl-dev libncurses6 libtinfo6 cmake pkg-config build-essential
+          docker build --target elixir-toolchain -t struo-elixir-toolchain -f infra/sandbox-image/Dockerfile infra/sandbox-image
+          container=$(docker create struo-elixir-toolchain true)
+          trap 'docker rm "$container"' EXIT
+          sudo docker cp "$container:/opt/." /opt/
+          sudo chown -R "$(id -u):$(id -g)" /opt/mix
+          echo /opt/erlang/bin >> "$GITHUB_PATH"
+          echo /opt/elixir/bin >> "$GITHUB_PATH"
+      - name: Install Struo
+        run: |
+          version=2.14.2
+          archive="struo-$version-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fLsS --retry 3 "https://github.com/tuist/struo/releases/download/$version/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "67772a7a1dd8738d92b4d5105b5c3b675c727ae09ddd490005baf75c658e0743  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/struo-bin"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/struo-bin"
+          "$RUNNER_TEMP/struo-bin/struo" --version
+          echo "$RUNNER_TEMP/struo-bin" >> "$GITHUB_PATH"
+      - name: Configure production execution for tuist/atlas
+        run: |
+          # No execution_image pin: Struo follows the image the service advertises.
+          cat >> struo.toml <<'EOF'
+
+          [infrastructures.production]
+          kind = "tuist"
+          account = "tuist"
+          project = "atlas"
+
+          [infrastructure.execution]
+          provider = "production"
+
+          [infrastructure.execution.properties.elixir]
+          schema_version = 1
+          os = "linux"
+          arch = "x86_64"
+          elixir_bin = "/opt/elixir/bin"
+          erlang_bin = "/opt/erlang/bin"
+          mix_home = "/opt/mix"
+          rebar3 = "/opt/mix/rebar3"
+          EOF
+          mkdir -p "$RUNNER_TEMP/struo-evidence"
+          cp struo.toml "$RUNNER_TEMP/struo-evidence/struo.toml"
+          nproc | tee "$RUNNER_TEMP/struo-evidence/coordinator-cpus.txt"
+          free -b > "$RUNNER_TEMP/struo-evidence/coordinator-memory.txt"
+          struo auth login --provider production --no-browser
+      - name: Materialize locked dependency sources
+        working-directory: atlas
+        run: mix deps.get --check-locked
+      - name: Compare local and remote cold and warm builds
+        run: |
+          set -euo pipefail
+          # Each mode builds cold, then warm from the remote cache, on this
+          # runner; modes alternate so neither always runs first.
+          for trial in 1 2 3; do
+            case "$trial" in
+              2) modes="remote local" ;;
+              *) modes="local remote" ;;
+            esac
+            for mode in $modes; do
+              remote_flags=(--remote --compute production)
+              if [ "$mode" = local ]; then remote_flags=(); fi
+              token="struo-production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$trial-$mode"
+              evidence="$RUNNER_TEMP/struo-evidence/$mode/trial-$trial"
+              mkdir -p "$evidence"
+              struo --version | tee "$evidence/version.txt"
+              for phase in cold warm; do
+                rm -rf .struo
+                export XDG_CACHE_HOME="$RUNNER_TEMP/struo-cache-$mode-$trial-$phase"
+                export XDG_STATE_HOME="$evidence/$phase-state"
+                /usr/bin/time -f '%e' -o "$evidence/$phase-wall-seconds.txt" \
+                  struo -vv build "${remote_flags[@]}" --config "token=$token" atlas/mix_application_test \
+                  2>&1 | tee "$evidence/$phase.log"
+                struo --format json cache stats > "$evidence/$phase-cache-stats.json"
+                find .struo/out -type f -print0 | sort -z | xargs -0 sha256sum > "$evidence/$phase-files.txt"
+                find .struo/out -type l -printf '%p -> %l\n' | sort > "$evidence/$phase-links.txt"
+                test -s "$evidence/$phase-files.txt"
+              done
+              if [ "$mode" = local ]; then
+                if grep -q 'remote action completed' "$evidence/cold.log"; then
+                  echo 'The local baseline dispatched worker actions' >&2
+                  exit 1
+                fi
+              else
+                diff -u "$evidence/cold-files.txt" "$evidence/warm-files.txt"
+                diff -u "$evidence/cold-links.txt" "$evidence/warm-links.txt"
+                grep -q 'remote action completed' "$evidence/cold.log"
+              fi
+              if grep -q 'remote execution response' "$evidence/warm.log"; then
+                echo 'Warm restoration unexpectedly dispatched worker actions' >&2
+                exit 1
+              fi
+            done
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: struo-production-evidence
+          path: ${{ runner.temp }}/struo-evidence
+
   automation-contracts:
+    if: github.event_name != 'workflow_dispatch'
     name: Automation compatibility
     runs-on: ubuntu-24.04
     steps:
@@ -69,12 +193,14 @@ jobs:
           elixir scripts/check_automation_contracts.exs "$previous"
 
   deployment:
+    if: github.event_name != 'workflow_dispatch'
     uses: ./.github/workflows/atlas-deployment-validation.yml
 
   # Build, lint, and test run through Struo, which derives the graph from
   # atlas/mix.exs and shares results through the tuist/atlas project. Forks
   # can't mint an OIDC token, so they fall back to the local cache.
   build:
+    if: github.event_name != 'workflow_dispatch'
     name: Build
     runs-on: tuist-linux-large
     permissions:
@@ -139,6 +265,7 @@ jobs:
           fi
 
   format:
+    if: github.event_name != 'workflow_dispatch'
     name: Format
     runs-on: tuist-linux-large
     needs: build
@@ -193,6 +320,7 @@ jobs:
           STRUO_CACHE_PROVIDER: ${{ steps.struo-auth.outcome == 'success' && 'tuist' || 'local' }}
 
   credo:
+    if: github.event_name != 'workflow_dispatch'
     name: Credo
     runs-on: tuist-linux
     needs: build
@@ -227,6 +355,7 @@ jobs:
       - run: mix credo
 
   test:
+    if: github.event_name != 'workflow_dispatch'
     name: Test
     runs-on: tuist-linux-large
     needs: build
@@ -312,6 +441,7 @@ jobs:
   # in the tuist/atlas-oci project, separate from the Mix build. Publishing
   # still happens in atlas-release.yml.
   image:
+    if: github.event_name != 'workflow_dispatch'
     name: Image
     runs-on: tuist-linux-large
     permissions:
@@ -356,6 +486,7 @@ jobs:
           STRUO_CACHE_PROVIDER: ${{ steps.struo-auth.outcome == 'success' && 'tuist-oci' || 'local' }}
 
   inbox-worker:
+    if: github.event_name != 'workflow_dispatch'
     name: Inbox Worker
     runs-on: tuist-linux
     defaults:
