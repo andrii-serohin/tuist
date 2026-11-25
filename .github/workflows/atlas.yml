@@ -87,7 +87,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: struo-candidates
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 110
     permissions:
       contents: read
       id-token: write
@@ -167,20 +167,27 @@ jobs:
         run: |
           set -euo pipefail
           # Each mode builds cold, then warm from the remote cache, on this
-          # runner; modes alternate so neither always runs first.
+          # runner; modes rotate so none always runs first. remote-euwest is
+          # the baseline with its cache pinned to the execution service's
+          # Kura region instead of the one endpoint discovery returns.
           for trial in 1 2 3; do
             case "$trial" in
-              1) modes="local remote-baseline remote" ;;
-              2) modes="remote local remote-baseline" ;;
-              *) modes="remote-baseline remote local" ;;
+              1) modes="local remote-baseline remote remote-euwest" ;;
+              2) modes="remote remote-euwest local remote-baseline" ;;
+              *) modes="remote-euwest local remote-baseline remote" ;;
             esac
             for mode in $modes; do
               remote_flags=(--remote --compute production)
               if [ "$mode" = local ]; then remote_flags=(); fi
               bin="$RUNNER_TEMP/struo-bin/struo"
-              if [ "$mode" = remote-baseline ]; then
-                bin="$RUNNER_TEMP/struo-baseline/struo"
-              fi
+              cache_env=()
+              case "$mode" in
+                remote-baseline) bin="$RUNNER_TEMP/struo-baseline/struo" ;;
+                remote-euwest)
+                  bin="$RUNNER_TEMP/struo-baseline/struo"
+                  cache_env=(TUIST_CACHE_ENDPOINT=https://tuist-eu-west-1.kura.tuist.dev)
+                  ;;
+              esac
               token="struo-production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$trial-$mode"
               evidence="$RUNNER_TEMP/struo-evidence/$mode/trial-$trial"
               mkdir -p "$evidence"
@@ -200,7 +207,7 @@ jobs:
                   sleep 2
                 fi
                 /usr/bin/time -f '%e' -o "$evidence/$phase-wall-seconds.txt" \
-                  "$bin" -vv build "${remote_flags[@]}" --config "token=$token" atlas/mix_application_test \
+                  env "${cache_env[@]}" "$bin" -vv build "${remote_flags[@]}" --config "token=$token" atlas/mix_application_test \
                   2>&1 | tee "$evidence/$phase.log"
                 if [ "$phase" = cold ]; then
                   sleep 1
@@ -211,7 +218,7 @@ jobs:
                   tcpdump -r "$evidence/cold.pcap" -nn -v -tttt 'tcp[tcpflags] & tcp-rst != 0' \
                     > "$evidence/cold-rst.txt" 2>/dev/null || true
                 fi
-                "$bin" --format json cache stats > "$evidence/$phase-cache-stats.json"
+                env "${cache_env[@]}" "$bin" --format json cache stats > "$evidence/$phase-cache-stats.json"
                 find .struo/out -type f -print0 | sort -z | xargs -0 sha256sum > "$evidence/$phase-files.txt"
                 find .struo/out -type l -printf '%p -> %l\n' | sort > "$evidence/$phase-links.txt"
                 test -s "$evidence/$phase-files.txt"
