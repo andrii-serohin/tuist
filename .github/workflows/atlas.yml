@@ -55,7 +55,7 @@ jobs:
           - name: main
             sha: 5393bded6f887c2f100793a960a74bff5f23af11
           - name: branch
-            sha: aac9f90899601a7ef9d8a329e32f2b69b2a1b333
+            sha: f981c6bfec1e5da4a832847e41032ac811eb8fe8
     defaults:
       run:
         working-directory: struo
@@ -169,13 +169,16 @@ jobs:
         run: |
           set -euo pipefail
           # Each mode builds cold, then warm from the remote cache, on this
-          # runner; modes rotate so none always runs first. Both modes use
-          # Struo 2.22.5 (aac9f908).
+          # runner; modes rotate so none always runs first. All use Struo
+          # f981c6bf. `remote` keeps the runner's TUIST_EXECUTION_ENDPOINT
+          # (the in-cluster gateway); `remote-lb` unsets it and goes through
+          # execution.tuist.dev's load balancer.
+          echo "TUIST_EXECUTION_ENDPOINT=${TUIST_EXECUTION_ENDPOINT:-unset}" | tee "$RUNNER_TEMP/struo-evidence/execution-endpoint.txt"
           for trial in 1 2 3; do
             case "$trial" in
-              1) modes="local remote" ;;
-              2) modes="remote local" ;;
-              *) modes="local remote" ;;
+              1) modes="local remote remote-lb" ;;
+              2) modes="remote-lb local remote" ;;
+              *) modes="remote remote-lb local" ;;
             esac
             for mode in $modes; do
               remote_flags=(--remote --compute production)
@@ -184,6 +187,7 @@ jobs:
               cache_env=()
               case "$mode" in
                 remote-baseline) bin="$RUNNER_TEMP/struo-baseline/struo" ;;
+                remote-lb) cache_env=(-u TUIST_EXECUTION_ENDPOINT) ;;
                 remote-euwest)
                   bin="$RUNNER_TEMP/struo-baseline/struo"
                   cache_env=(TUIST_CACHE_ENDPOINT=https://tuist-eu-west-1.kura.tuist.dev)
