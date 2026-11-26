@@ -86,7 +86,8 @@ jobs:
     name: Struo production comparison
     if: github.event_name == 'workflow_dispatch'
     needs: struo-candidates
-    runs-on: ubuntu-24.04
+    # Tuist runners share the runners-linux hosts with the RE workers.
+    runs-on: tuist-linux-large
     timeout-minutes: 110
     permissions:
       contents: read
@@ -156,7 +157,8 @@ jobs:
           EOF
           mkdir -p "$RUNNER_TEMP/struo-evidence"
           cp struo.toml "$RUNNER_TEMP/struo-evidence/struo.toml"
-          getent ahosts tuist-eu-west-1.kura.tuist.dev | tee "$RUNNER_TEMP/struo-evidence/kura-addresses.txt"
+          for host in tuist-eu-west-1.kura.tuist.dev tuist-us-west-1.kura.tuist.dev execution.tuist.dev tuist.dev; do getent ahosts "$host" | head -1 || true; done | tee "$RUNNER_TEMP/struo-evidence/kura-addresses.txt"
+          curl -s https://ipinfo.io/json | tee "$RUNNER_TEMP/struo-evidence/coordinator-location.json" || true
           nproc | tee "$RUNNER_TEMP/struo-evidence/coordinator-cpus.txt"
           free -b > "$RUNNER_TEMP/struo-evidence/coordinator-memory.txt"
           struo auth login --provider production --no-browser
@@ -167,13 +169,13 @@ jobs:
         run: |
           set -euo pipefail
           # Each mode builds cold, then warm from the remote cache, on this
-          # runner; modes rotate so none always runs first. remote-baseline is
-          # Struo main before the new-connection stream limit fix.
+          # runner; modes rotate so none always runs first. Both modes use
+          # Struo 2.22.5 (aac9f908).
           for trial in 1 2 3; do
             case "$trial" in
-              1) modes="local remote-baseline remote" ;;
-              2) modes="remote local remote-baseline" ;;
-              *) modes="remote-baseline remote local" ;;
+              1) modes="local remote" ;;
+              2) modes="remote local" ;;
+              *) modes="local remote" ;;
             esac
             for mode in $modes; do
               remote_flags=(--remote --compute production)
@@ -198,7 +200,7 @@ jobs:
                 # Cold builds record every connection's SYN, FIN and RST on
                 # port 443, plus ICMP, to show which side resets connections.
                 if [ "$phase" = cold ]; then
-                  nstat -az > "$evidence/cold-nstat-before.txt"
+                  nstat -az > "$evidence/cold-nstat-before.txt" || true
                   sudo tcpdump -i any -nn -s 128 -U -w "$evidence/cold.pcap" \
                     '(tcp port 443 and (tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0)) or icmp' \
                     2> "$evidence/cold-tcpdump.log" &
@@ -212,8 +214,8 @@ jobs:
                   sleep 1
                   sudo kill -INT "$capture" || true
                   wait "$capture" || true
-                  nstat -az > "$evidence/cold-nstat-after.txt"
-                  sudo chown "$(id -u):$(id -g)" "$evidence/cold.pcap"
+                  nstat -az > "$evidence/cold-nstat-after.txt" || true
+                  sudo chown "$(id -u):$(id -g)" "$evidence/cold.pcap" || true
                   tcpdump -r "$evidence/cold.pcap" -nn -v -tttt 'tcp[tcpflags] & tcp-rst != 0' \
                     > "$evidence/cold-rst.txt" 2>/dev/null || true
                 fi
