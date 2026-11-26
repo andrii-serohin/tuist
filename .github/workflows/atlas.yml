@@ -53,9 +53,9 @@ jobs:
       matrix:
         include:
           - name: main
-            sha: a650031bb9a1c40337cce5f12adf8423826ea9bc
+            sha: 5393bded6f887c2f100793a960a74bff5f23af11
           - name: branch
-            sha: 98808c8d4e89ee1d36436a2b0087e33dac7e03ee
+            sha: aac9f90899601a7ef9d8a329e32f2b69b2a1b333
     defaults:
       run:
         working-directory: struo
@@ -68,7 +68,7 @@ jobs:
           persist-credentials: false
       - name: Build struo-cli
         env:
-          STRUO_RELEASE_VERSION: 2.15.5-${{ matrix.name }}
+          STRUO_RELEASE_VERSION: 2.22.5-${{ matrix.name }}
         run: |
           sudo apt-get update -y
           sudo apt-get install -y binutils build-essential libcap-ng-dev libasound2-dev
@@ -167,14 +167,13 @@ jobs:
         run: |
           set -euo pipefail
           # Each mode builds cold, then warm from the remote cache, on this
-          # runner; modes rotate so none always runs first. remote-euwest is
-          # the baseline with its cache pinned to the execution service's
-          # Kura region instead of the one endpoint discovery returns.
+          # runner; modes rotate so none always runs first. remote-baseline is
+          # Struo main before the new-connection stream limit fix.
           for trial in 1 2 3; do
             case "$trial" in
-              1) modes="local remote-baseline remote remote-euwest" ;;
-              2) modes="remote remote-euwest local remote-baseline" ;;
-              *) modes="remote-euwest local remote-baseline remote" ;;
+              1) modes="local remote-baseline remote" ;;
+              2) modes="remote local remote-baseline" ;;
+              *) modes="remote-baseline remote local" ;;
             esac
             for mode in $modes; do
               remote_flags=(--remote --compute production)
