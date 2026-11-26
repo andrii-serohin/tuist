@@ -1,0 +1,75 @@
+# Temporary: runnersbench v3 (lockyer-labs/runnersbench@976d934) cache steps on tuist-macos,
+# before/after routing actions/cache on rack Macs to Tuist storage. Delete with the branch.
+name: runnersbench macOS cache (temporary)
+
+on:
+  push:
+    branches: [bench/macos-actions-cache]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  bench:
+    if: github.repository == 'tuist/tuist'
+    name: ${{ matrix.label }} (${{ matrix.rep }})
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { provider: tuist, name: Tuist, label: tuist-macos, arch: arm64, os: macos, price_per_minute: 0.05, billing: { increment_seconds: 1 }, enabled: true, notes: "M5 Pro, 8 vCPU, 24 GB.", pricing_source: "https://tuist.dev/pricing", rep: 1 }
+          - { provider: tuist, name: Tuist, label: tuist-macos, arch: arm64, os: macos, price_per_minute: 0.05, billing: { increment_seconds: 1 }, enabled: true, notes: "M5 Pro, 8 vCPU, 24 GB.", pricing_source: "https://tuist.dev/pricing", rep: 2 }
+          - { provider: tuist, name: Tuist, label: tuist-macos, arch: arm64, os: macos, price_per_minute: 0.05, billing: { increment_seconds: 1 }, enabled: true, notes: "M5 Pro, 8 vCPU, 24 GB.", pricing_source: "https://tuist.dev/pricing", rep: 3 }
+    env:
+      CACHE_KEY: bench-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.label }}-${{ matrix.rep }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: lockyer-labs/runnersbench
+          ref: 976d9348563a91c0752bb922f789c4bfd27878b5
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - name: Generate cache data
+        continue-on-error: true
+        run: |
+          echo "CACHE_DIR=$RUNNER_TEMP/cache-bench" >> "$GITHUB_ENV"
+          python bench/cache.py generate "$RUNNER_TEMP/cache-bench"
+      - name: Cache save
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+      - name: Clear cache data
+        continue-on-error: true
+        run: python bench/cache.py saved "$CACHE_DIR"
+      - name: Cache restore
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+      - name: Check restored data
+        continue-on-error: true
+        run: python bench/cache.py restored "$CACHE_DIR" "${{ steps.restore.outputs.cache-hit }}"
+      - name: Benchmark
+        env:
+          RUNNER_SPEC: ${{ toJSON(matrix) }}
+        run: python bench/run.py --output "$RUNNER_TEMP/result.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ matrix.label }}-${{ matrix.rep }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+      - name: Delete the cache
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python bench/cache.py delete "$CACHE_KEY"
